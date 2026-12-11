@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wedding bouquet · ASCII</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07070b; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="frames.js"></script>
+<script>
+// The bouquet turntable (frames.js) redrawn as coloured letters.
+// Click or R: replay the build-up · Space: pause the turn
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const layer = document.createElement('canvas'), g = layer.getContext('2d');
+const sampler = document.createElement('canvas'), sg = sampler.getContext('2d', { willReadFrequently: true });
+const RAMP = "`.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwqkP6h9d4VpOGbUAKXHm8RD#$Bg0MNWQ%&@";
+const FPS = 10;                                    // the source turns once in 30 frames at 10 fps
+const REVEAL = 3.2;                                // seconds for the bouquet to build up from the stems
+
+let W, H, dpr, CW, CH, cols, rows, fc, fr, ox, oy, frames = [], seed, sheet;
+let start = performance.now(), paused = false, pauseAt = 0, turn = 0, step = 0, lastTick = 0;
+
+const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const slopeChar = (dx, dy) => Math.abs(dx) < 0.45 * Math.abs(dy) ? '|' : Math.abs(dy) < 0.45 * Math.abs(dx) ? '-' : (dx * dy < 0 ? '/' : '\\');
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  CH = Math.max(6, Math.floor(H / 105)); CW = CH * 0.6;
+  cols = Math.ceil(W / CW); rows = Math.ceil(H / CH);
+  for (const c of [cv, layer]) { c.width = W * dpr; c.height = H * dpr; }
+  // fit the frame (its aspect) into the window, in cells
+  const fh = H * 0.98, fw = Math.min(W * 0.98, fh * SHEET.w / SHEET.h);
+  fc = Math.round(fw / CW); fr = Math.round(fw * SHEET.h / SHEET.w / CH);
+  ox = Math.floor((cols - fc) / 2); oy = Math.floor((rows - fr) / 2);
+  seed = Float32Array.from({ length: fc * fr }, () => Math.random());
+  if (sheet) frames = Array.from({ length: SHEET.count }, (_, i) => sample(i));
+}
+
+// one source frame -> per cell: colour, letter, or nothing (background)
+function sample(i) {
+  sampler.width = fc; sampler.height = fr;
+  sg.imageSmoothingQuality = 'high';
+  sg.drawImage(sheet, (i % SHEET.cols) * SHEET.w, Math.floor(i / SHEET.cols) * SHEET.h, SHEET.w, SHEET.h, 0, 0, fc, fr);
+  const px = sg.getImageData(0, 0, fc, fr).data, n = fc * fr;
+  const lum = new Float32Array(n), keep = new Uint8Array(n);
+  for (let k = 0; k < n; k++) {
+    const r = px[k * 4] / 255, gg = px[k * 4 + 1] / 255, b = px[k * 4 + 2] / 255;
+    const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), l = (mx + mn) / 2;
+    const s = mx === mn ? 0 : (mx - mn) / (1 - Math.abs(2 * l - 1));
+    lum[k] = 0.3 * r + 0.59 * gg + 0.11 * b;
+    const x = k % fc, y = (k / fc) | 0;
+    const watermark = x > fc * 0.8 && x < fc * 0.875 && y > fr * 0.885 && y < fr * 0.93;   // Gemini's ✦ mark (measured)
+    keep[k] = !watermark && (l > 0.2 || (s > 0.22 && l > 0.07)) ? 1 : 0;   // backdrop is dark and grey
+  }
+  // local contrast: brightness against its 5x5 neighbourhood, so each rose's spiral of petals reads
+  const blurH = new Float32Array(n), blur = new Float32Array(n);
+  for (let y = 0; y < fr; y++) for (let x = 0; x < fc; x++) {
+    let s = 0, c = 0;
+    for (let d = -2; d <= 2; d++) { const xx = x + d; if (xx >= 0 && xx < fc) { s += lum[y * fc + xx]; c++; } }
+    blurH[y * fc + x] = s / c;
+  }
+  for (let y = 0; y < fr; y++) for (let x = 0; x < fc; x++) {
+    let s = 0, c = 0;
+    for (let d = -2; d <= 2; d++) { const yy = y + d; if (yy >= 0 && yy < fr) { s += blurH[yy * fc + x]; c++; } }
+    blur[y * fc + x] = s / c;
+  }
+  const detail = new Float32Array(n), kept = [];
+  for (let k = 0; k < n; k++) if (keep[k]) { detail[k] = lum[k] + 1.6 * (lum[k] - blur[k]); kept.push(detail[k]); }
+  kept.sort((a, b) => a - b);
+  const lo = kept[Math.floor(kept.length * 0.04)] ?? 0, hi = kept[Math.floor(kept.length * 0.97)] ?? 1;
+  const ch = new Array(n), col = new Array(n);
+  const K = (xx, yy) => xx >= 0 && yy >= 0 && xx < fc && yy < fr ? keep[yy * fc + xx] : 0;
+  for (let y = 0; y < fr; y++) for (let x = 0; x < fc; x++) {
+    const k = y * fc + x;
+    if (!keep[k]) continue;
+    const t = clamp((detail[k] - lo) / (hi - lo));
+    if (!K(x - 1, y) || !K(x + 1, y) || !K(x, y - 1) || !K(x, y + 1)) {
+      // the outline of the bouquet: a stroke along the edge of the shape
+      const gx = K(x + 1, y) - K(x - 1, y), gy = K(x, y + 1) - K(x, y - 1);
+      ch[k] = gx || gy ? slopeChar(-gy / CH, gx / CW) : '.';
+    } else ch[k] = RAMP[Math.min(RAMP.length - 1, Math.floor(t * RAMP.length))];
+    // stronger colour, shaded by the same contrast; deep reds get extra lift so they read as red, not black
+    const avg = (px[k * 4] + px[k * 4 + 1] + px[k * 4 + 2]) / 3;
+    const f = (0.6 + 0.65 * t) * (1 + 0.8 * clamp((0.35 - lum[k]) / 0.35));
+    const c = [0, 1, 2].map(j => Math.min(255, Math.round((avg + (px[k * 4 + j] - avg) * 1.4) * f + 6)) >> 3 << 3);
+    col[k] = `rgb(${c[0]},${c[1]},${c[2]})`;
+  }
+  return { ch, col };
+}
+
+const SCRAMBLE = '!#$%&*+-/<=>?@[]^~';
+function draw(t) {
+  const f = frames[turn], n = fc * fr, reveal = clamp(t / REVEAL);
+  const buckets = new Map(), put = (c, k, color) => { let b = buckets.get(color); if (!b) buckets.set(color, b = []); b.push(c, k); };
+  for (let k = 0; k < n; k++) {
+    if (!f.ch[k]) continue;
+    const y = (k / fc) | 0;
+    // build up from the stems to the top, with a ragged front
+    const at = (1 - y / fr) * 0.85 + seed[k] * 0.15, age = (reveal - at) * REVEAL;
+    if (reveal < 1 && age < 0) continue;
+    if (reveal < 1 && age < 0.25) { put(SCRAMBLE[(Math.random() * SCRAMBLE.length) | 0], k, '#ffffff'); continue; }
+    // dew glints: a few letters flash white on their own beat
+    const tw = Math.sin(t * (1.3 + seed[k] * 2.2) + seed[k] * 60);
+    if (seed[k] > 0.985 && tw > 0.96) { put('*', k, '#ffffff'); continue; }
+    put(f.ch[k], k, f.col[k]);
+  }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = `bold ${Math.round(CH * 1.05)}px "FiraCode Nerd Font", ui-monospace, Menlo, Consolas, monospace`;
+  g.textBaseline = 'top';
+  for (const [color, list] of buckets) {
+    g.fillStyle = color;
+    for (let i = 0; i < list.length; i += 2) {
+      const k = list[i + 1];
+      g.fillText(list[i], (ox + k % fc) * CW, (oy + ((k / fc) | 0)) * CH);
+    }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#07070b'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 0.35; ctx.filter = `blur(${Math.round(CH * 0.8 * dpr)}px)`; ctx.drawImage(layer, 0, 0);
+  ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.drawImage(layer, 0, 0);
+}
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (!frames.length) return;
+  const t = (now - start) / 1000;
+  if (!paused && now - lastTick > 1000 / FPS) {
+    // play forward then backward: the source's last frame does not meet its first, a straight loop would jump
+    const n = frames.length; step = (step + 1) % (2 * n - 2); turn = step < n ? step : 2 * n - 2 - step; lastTick = now;
+  }
+  draw(paused ? (pauseAt - start) / 1000 : t);
+}
+
+function restart() { start = performance.now(); paused = false; }
+addEventListener('resize', resize);
+cv.addEventListener('click', restart);
+addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') restart();
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (paused) { start += performance.now() - pauseAt; paused = false; } else { paused = true; pauseAt = performance.now(); }
+  }
+});
+sheet = new Image();
+sheet.onload = () => { resize(); start = performance.now(); };
+sheet.src = SHEET.src;
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

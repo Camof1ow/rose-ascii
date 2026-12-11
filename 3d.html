@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bridal bouquet · ASCII 3D</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #08080c; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  #hint { position: fixed; left: 14px; bottom: 10px; color: #5c5866; font: 12px ui-monospace, monospace; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="ASCII bridal bouquet, drag to rotate"></canvas>
+<div id="hint">drag: rotate · shift/right-drag: move · wheel: zoom · double-click: reset · R: replay · space: pause</div>
+<script>
+// A round bridal bouquet built as 3D surfaces, lit, turned slowly and drawn as letters.
+// Drag: rotate · Shift/right-drag: move · Wheel or pinch: zoom · Double-click: reset view · R: replay · Space: pause
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const layer = document.createElement('canvas'), g = layer.getContext('2d');
+
+// ---------- palette: each material is a ramp from shadow to highlight ----------
+const COLORS = [], PALS = [];
+function pal(list) { PALS.push(list.map(c => (COLORS.push(c), COLORS.length - 1))); return PALS.length - 1; }
+// rose colours differ by hue, not just brightness, so each one stays apart from its neighbours as letters
+const P_IVORY = pal(['#3e3a35', '#77716a', '#b9b2a7', '#e6dfd3', '#f8f3ea', '#fffdf8', '#ffffff']);
+const P_BLUSH = pal(['#4d1424', '#86284a', '#c24672', '#ec6f98', '#ff9cb8', '#ffc6d6', '#ffe8ef']);
+const P_CHAMP = pal(['#4a2a12', '#7f4a22', '#b87339', '#e09a55', '#f3bb80', '#ffd8ad', '#fff0dd']);
+const P_BURG = pal(['#2b0208', '#55061a', '#8a0c2c', '#bd123b', '#e52a52', '#ff5f7e', '#ffa1b4']);
+const P_FOLIAGE = pal(['#1a3d22', '#2a5e33', '#3d8247', '#58a862', '#7fcc84']);
+const P_EUC = pal(['#3e5249', '#5f7a6e', '#86a596', '#a9c6b8', '#cde3d7', '#eef8f2']);
+const P_SATIN = pal(['#4d4842', '#837b71', '#b8afa3', '#ddd5c9', '#f4eee6', '#ffffff']);
+const P_PEARL = pal(['#8a857c', '#d8d2c6', '#ffffff']);
+const P_BREATH = pal(['#7d7a74', '#d9d6cf', '#ffffff']);
+const P_STEM = pal(['#2f5a28', '#4a823e', '#69a656', '#8fca72', '#b5e696']);
+const P_MOTE = pal(['#3d3424', '#8c7448', '#f2d79a']);
+const ROSE_PALS = [P_IVORY, P_BLUSH, P_CHAMP, P_BURG];
+const POINT_PALS = new Set([P_PEARL, P_BREATH]);
+const RAMP = ' .:-=+*#%@';
+const colorOf = (p, s) => { const l = PALS[p]; return l[Math.max(0, Math.min(l.length - 1, Math.floor(s * l.length)))]; };
+
+// ---------- helpers ----------
+const TAU = Math.PI * 2;
+const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const ease = v => { v = clamp(v); return v * v * (3 - 2 * v); };
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+const onSphere = (tilt, around) => [Math.sin(tilt) * Math.sin(around), Math.cos(tilt), Math.sin(tilt) * Math.cos(around)];
+// columns X, Y, Z of a frame whose Y axis points along d
+function frameAlong(d) {
+  d = norm(d);
+  const X = norm(cross(d, Math.abs(d[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0]));
+  return [X, d, cross(X, d)];
+}
+let rng = 7;
+const rand = () => (rng = (rng * 16807) % 2147483647) / 2147483647;   // fixed seed: same bouquet every run
+
+// ---------- geometry: points with normals ----------
+// a: shading factor baked into the shape, q: reveal parameter (0..1, drawn when q <= limit)
+class Geo {
+  constructor() { this.p = []; this.n = []; this.a = []; this.q = []; }
+  grid(nu, nv, f, a = 1, q = 0) {
+    const pts = [];
+    for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) pts.push(f(i / (nu - 1), nv > 1 ? -1 + 2 * j / (nv - 1) : 0));
+    for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) {
+      const at = (ii, jj) => pts[Math.max(0, Math.min(nu - 1, ii)) * nv + Math.max(0, Math.min(nv - 1, jj))];
+      const du = add(at(i + 1, j), at(i - 1, j), -1), dv = add(at(i, j + 1), at(i, j - 1), -1);
+      const u = i / (nu - 1), v = nv > 1 ? -1 + 2 * j / (nv - 1) : 0;
+      this.p.push(...pts[i * nv + j]); this.n.push(...norm(cross(du, dv)));
+      this.a.push(typeof a === 'function' ? a(u, v) : a); this.q.push(typeof q === 'function' ? q(u, v) : q);
+    }
+    return this;
+  }
+  point(p, n, a = 1, q = 0) { this.p.push(...p); this.n.push(...n); this.a.push(a); this.q.push(q); return this; }
+  done() {
+    this.P = new Float32Array(this.p); this.N = new Float32Array(this.n);
+    this.A = new Float32Array(this.a); this.Q = new Float32Array(this.q);
+    this.count = this.A.length; delete this.p; delete this.n; delete this.a; delete this.q;
+    return this;
+  }
+}
+
+// A rose, base at the origin, opening along +y; open 0 tight bud .. 1 full bloom.
+// Petals are curved sheets set round the axis at the golden angle: inner ones stand up and wrap the
+// heart, outer ones are longer and lean out. style 0: cupped garden rose, many short petals;
+// style 1: classic rose, fewer petals with tips that roll outward.
+const GOLDEN = 2.39996, roseCache = new Map();
+function roseGeo(open, style) {
+  const step = Math.round(open * 30), key = style * 100 + step;
+  if (roseCache.has(key)) return roseCache.get(key);
+  const o = step / 30, geo = new Geo();
+  const petals = style ? 11 : 17, leanMax = style ? 1.05 : 0.8, curlMax = style ? 1.3 : 0.45;
+  for (let j = 0; j < petals; j++) {
+    const layer = j / (petals - 1), phi = j * GOLDEN;
+    const L = (0.07 + 0.12 * layer) * (0.78 + 0.22 * o);
+    const span = Math.PI * (style ? 1.25 - 0.55 * layer : 1.05 - 0.45 * layer);
+    const r0 = 0.006 + 0.024 * layer * (0.4 + 0.6 * o);
+    const lean = 0.05 + (0.1 + leanMax * Math.pow(layer, 1.2)) * o;
+    const curl = (0.2 + curlMax * layer) * o;
+    geo.grid(13, 15, (u, v) => {
+      const tilt = lean + curl * u * u / 2;
+      const rad = r0 + L * u * Math.sin(tilt) + v * v * u * 0.012 * o;      // edges roll back a little
+      const half = span / 2 * (0.5 + 0.5 * Math.sin(Math.PI * Math.min(1, 0.15 + u)));
+      const ang = phi + v * half;
+      return [rad * Math.cos(ang), L * u * Math.cos(tilt) - v * v * u * 0.008, rad * Math.sin(ang)];
+    }, u => (0.5 + 0.5 * layer) * (0.8 + 0.2 * u));      // a deeper heart makes each rose read as its own ring
+  }
+  geo.done();
+  roseCache.set(key, geo);
+  return geo;
+}
+
+// ---------- the bouquet ----------
+const DOME = [0, -0.1, 0], DOME_R = 0.6;
+// one rose on top, rings of 6, 12 and 16 round it, each facing straight out of the dome
+const RINGS = [[0, 1], [0.44, 6], [0.88, 12], [1.3, 16]];
+const COLOUR_CYCLE = [0, 1, 2, 0, 3, 2, 1, 0, 2, 1, 3, 0, 2, 1];
+const ROSES = [];
+RINGS.forEach(([tilt, count], ring) => {
+  for (let i = 0; i < count; i++) {
+    const around = (i + (ring % 2) * 0.5) / count * TAU + ring * 0.3;
+    const dir = onSphere(tilt + (rand() - 0.5) * 0.12, around + (rand() - 0.5) * 0.12);
+    const c = COLOUR_CYCLE[(ROSES.length * 5 + ring) % COLOUR_CYCLE.length];
+    // heads sit at different depths (up to ~0.15 apart), so the dome is layered rather than one smooth shell
+    ROSES.push({ dir, ring, base: add(DOME, dir, DOME_R - 0.09 + 0.15 * rand()), frame: frameAlong(dir), pal: ROSE_PALS[c],
+      style: c === 3 ? 1 : 0, size: (c === 3 ? 0.76 : 0.8) * (0.8 + 0.38 * rand()), delay: rand(),
+      openMax: rand() < 0.12 ? 0.5 : 1 });                     // a few stay half open
+  }
+});
+// buds on their own stems, poking out a little above the open roses in the gaps between them
+for (let i = 0; i < 9; i++) {
+  const tilt = 0.25 + rand() * 1.0, around = rand() * TAU, dir = onSphere(tilt, around);
+  const c = COLOUR_CYCLE[(i * 3 + 1) % COLOUR_CYCLE.length];
+  ROSES.push({ dir, ring: Math.round(tilt / 0.44), base: add(DOME, dir, DOME_R + 0.05 + 0.08 * rand()), frame: frameAlong(dir),
+    pal: ROSE_PALS[c], style: 1, size: 0.58 + 0.14 * rand(), delay: rand(), openMax: 0.12 + 0.22 * rand() });
+}
+
+// baby's breath: little white florets scattered over the dome between the roses
+const BREATH = new Geo();
+for (let i = 0; i < 170; i++) {
+  const d = onSphere(Math.acos(1 - rand() * 1.05), rand() * TAU);
+  for (let f = 0; f < 3; f++) {
+    const j = [(rand() - 0.5) * 0.04, (rand() - 0.5) * 0.04, (rand() - 0.5) * 0.04];
+    BREATH.point(add(add(DOME, d, DOME_R + 0.05 + rand() * 0.04), j), d, 0.8 + 0.2 * rand(), rand());
+  }
+}
+BREATH.done();
+
+// handle: stems bound in satin ribbon, a column of pearls down the front
+const HANDLE_TOP = -0.42, HANDLE_BOTTOM = -1.05, HANDLE_R = 0.1;
+const HANDLE = new Geo().grid(40, 48, (u, v) => {
+  const y = HANDLE_TOP + (HANDLE_BOTTOM - HANDLE_TOP) * u, r = HANDLE_R * (1 - 0.12 * u), a = v * Math.PI;
+  return [r * Math.sin(a), y, r * Math.cos(a)];
+}, (u, v) => 0.82 + 0.18 * Math.cos((u * 9 + v * 0.5) * TAU), u => 1 - u).done();   // the wraps of ribbon
+const PEARLS = new Geo();
+for (let i = 0; i < 7; i++) {
+  const y = HANDLE_TOP - 0.06 - i * 0.075, r = HANDLE_R * (1 - 0.12 * (HANDLE_TOP - y) / (HANDLE_TOP - HANDLE_BOTTOM)) + 0.012;
+  PEARLS.grid(5, 6, (u, v) => {
+    const th = u * Math.PI, ph = v * Math.PI;
+    return [0.012 * Math.sin(th) * Math.cos(ph), y + 0.012 * Math.cos(th), r + 0.012 * Math.sin(th) * Math.sin(ph)];
+  }, 1, 1 - (y - HANDLE_BOTTOM) / (HANDLE_TOP - HANDLE_BOTTOM));
+}
+PEARLS.done();
+// the cut stems below the ribbon
+const STEMS = new Geo();
+for (let i = 0; i < 26; i++) {
+  const a = rand() * TAU, r = Math.sqrt(rand()) * 0.075, x = r * Math.sin(a), z = r * Math.cos(a), lean = (rand() - 0.5) * 0.03;
+  const thick = 0.009 * (0.7 + 0.6 * rand());                   // no two stems quite the same
+  STEMS.grid(16, 5, (u, v) => {
+    const y = HANDLE_BOTTOM + 0.02 - u * 0.36, ang = v * Math.PI;
+    return [x + lean * u + thick * Math.sin(ang), y, z + thick * Math.cos(ang)];
+  }, 0.9, u => 1 - u * 0.1);
+}
+STEMS.done();
+
+function bezier(a, b, c, s) {
+  const m = 1 - s;
+  return [0, 1, 2].map(j => m * m * a[j] + 2 * m * s * b[j] + s * s * c[j]);
+}
+// every rose on its own stem, fanning out from where the ribbon ties the bunch
+const ROSE_STEMS = new Geo();
+ROSES.forEach((r, i) => {
+  const thick = 0.011 * (0.7 + 0.6 * rand());                   // no two stems quite the same
+  const a = [0.035 * Math.cos(i * 2.4), HANDLE_TOP + 0.02, 0.035 * Math.sin(i * 2.4)];
+  const c = add(r.base, r.dir, -0.01), b = [c[0] * 0.3, a[1] + (c[1] - a[1]) * 0.6, c[2] * 0.3];
+  ROSE_STEMS.grid(34, 5, (u, v) => {
+    const p = bezier(a, b, c, u), t = norm(add(bezier(a, b, c, Math.min(1, u + 0.01)), bezier(a, b, c, Math.max(0, u - 0.01)), -1));
+    const side = frameAlong(t), ang = v * Math.PI;
+    const rad = thick * (1.15 - 0.3 * u);                          // a little thinner towards the flower
+    return add(add(p, side[0], rad * Math.cos(ang)), side[2], rad * Math.sin(ang));
+  }, 0.9, u => u);
+});
+ROSE_STEMS.done();
+
+// eucalyptus: thin sprigs from the tie, each with round leaves in pairs along it and one at the tip
+const EUC = new Geo();
+function eucLeaf(root, out, len, twist, q) {
+  // a round leaf whose stalk end sits on the sprig, pointing along `out`
+  const O = norm(out), S = norm(cross(O, [0, 1, 0])), U = cross(S, O), w = len * 0.42;
+  EUC.grid(9, 7, (u, v) => {
+    const half = w * Math.sqrt(Math.max(0, Math.sin(Math.PI * u)));
+    const side = v * half, lift = -u * u * 0.03;
+    const sx = S[0] * Math.cos(twist) + U[0] * Math.sin(twist), sy = S[1] * Math.cos(twist) + U[1] * Math.sin(twist), sz = S[2] * Math.cos(twist) + U[2] * Math.sin(twist);
+    return [root[0] + O[0] * u * len + sx * side + U[0] * lift, root[1] + O[1] * u * len + sy * side + U[1] * lift, root[2] + O[2] * u * len + sz * side + U[2] * lift];
+  }, (u, v) => 0.75 + 0.25 * (1 - Math.abs(v)), q);
+}
+for (let i = 0; i < 10; i++) {
+  const around = i / 10 * TAU + rand() * 0.3, tilt = 1.55 + rand() * 0.3;
+  const a = [0.03 * Math.cos(around), HANDLE_TOP + 0.03, 0.03 * Math.sin(around)];
+  const c = add(DOME, onSphere(tilt, around), DOME_R + 0.1 + rand() * 0.08);
+  const b = [c[0] * 0.35, a[1] + (c[1] - a[1]) * 0.7, c[2] * 0.35];
+  EUC.grid(24, 4, (u, v) => {
+    const p = bezier(a, b, c, u), t = norm(add(bezier(a, b, c, Math.min(1, u + 0.01)), bezier(a, b, c, Math.max(0, u - 0.01)), -1));
+    const side = frameAlong(t), ang = v * Math.PI;
+    return add(add(p, side[0], 0.006 * Math.cos(ang)), side[2], 0.006 * Math.sin(ang));
+  }, 0.8, u => u);
+  for (const [s, sgn] of [[0.5, 1], [0.5, -1], [0.75, 1], [0.75, -1]]) {
+    const p = bezier(a, b, c, s), t = norm(add(bezier(a, b, c, s + 0.01), bezier(a, b, c, s - 0.01), -1));
+    const perp = norm(cross(t, [0, 1, 0])), radial = norm([p[0], 0, p[2]]);
+    eucLeaf(p, [perp[0] * sgn + radial[0] * 0.6, -0.3, perp[2] * sgn + radial[2] * 0.6], 0.08 + rand() * 0.04, (rand() - 0.5) * 0.8, s);
+  }
+  eucLeaf(c, norm(add(c, bezier(a, b, c, 0.99), -1)), 0.07 + rand() * 0.03, (rand() - 0.5) * 0.8, 1);
+}
+EUC.done();
+
+// five green sepals under each flower: they hug the bud, then fold back as it opens
+const sepalCache = new Map();
+function sepalGeo(open) {
+  const step = Math.round(open * 10);
+  if (sepalCache.has(step)) return sepalCache.get(step);
+  const o = step / 10, geo = new Geo();
+  for (let k = 0; k < 5; k++) {
+    const phi = k * TAU / 5 + 0.4, bend = 0.45 + 1.5 * o;
+    geo.grid(10, 5, (u, v) => {
+      const len = 0.11 * u, w = 0.22 * Math.sin(Math.PI * Math.min(1, 0.1 + u * 0.9)) * (1 - 0.5 * u);
+      const rad = 0.012 + len * Math.sin(bend), ang = phi + v * w;
+      return [rad * Math.cos(ang), 0.01 + len * Math.cos(bend), rad * Math.sin(ang)];
+    }, 0.85);
+  }
+  geo.grid(8, 10, (u, v) => {                                 // the round hip the petals sit in
+    const th = Math.PI * (0.5 + 0.5 * u), ph = v * Math.PI;
+    return [0.028 * Math.sin(th) * Math.cos(ph), 0.012 + 0.03 * Math.cos(th), 0.028 * Math.sin(th) * Math.sin(ph)];
+  }, 0.8);
+  sepalCache.set(step, geo.done());
+  return geo;
+}
+
+// the bow at the top of the handle: two loops, a knot and two long tails
+const BOW_C = [0, HANDLE_TOP - 0.04, HANDLE_R + 0.04];
+const BOW = new Geo();
+for (const sgn of [-1, 1]) {
+  BOW.grid(36, 6, (u, v) => {
+    const a = u * TAU;
+    const x = sgn * 0.19 * (1 - Math.cos(a)) / 2 * 1.4, y = 0.085 * Math.sin(a) * (0.6 + 0.4 * (1 - Math.cos(a)) / 2);
+    return [BOW_C[0] + x, BOW_C[1] + y + 0.025 * (1 - Math.cos(a)) / 2, BOW_C[2] + v * 0.045 - 0.02 * (1 - Math.cos(a)) / 2];
+  }, (u) => 0.85 + 0.15 * Math.cos(u * TAU), 0.98);
+  BOW.grid(40, 6, (u, v) => {
+    const th = sgn * 0.35 + u * 1.3 * sgn;                     // the tail twists as it falls
+    const px = BOW_C[0] + sgn * (0.02 + 0.22 * Math.pow(u, 0.8)), py = BOW_C[1] - 0.02 - 0.85 * u, pz = BOW_C[2] + 0.02 - 0.05 * u;
+    return [px + v * 0.042 * Math.cos(th), py, pz + v * 0.042 * Math.sin(th)];
+  }, (u) => 0.9, u => u);
+}
+BOW.grid(8, 8, (u, v) => {                                     // the knot
+  const th = u * Math.PI, ph = v * Math.PI;
+  return [BOW_C[0] + 0.03 * Math.sin(th) * Math.cos(ph), BOW_C[1] + 0.025 * Math.cos(th), BOW_C[2] + 0.015 + 0.02 * Math.sin(th) * Math.sin(ph)];
+}, 1, 0.98);
+BOW.done();
+
+// ---------- camera, light ----------
+const EYE = [0, 0.35, 4.6], TARGET = [0, -0.42, 0];
+const FWD = norm(add(TARGET, EYE, -1)), RIGHT = norm(cross(FWD, [0, 1, 0])), UP = cross(RIGHT, FWD);
+const VIEW = [-FWD[0], -FWD[1], -FWD[2]];
+const KEY = norm([-0.6, 0.7, 0.55]), HALF = norm(add(KEY, VIEW));
+const BACK = norm([0.5, 0.3, -0.8]);                           // a thin warm rim light from behind
+
+// ---------- grid buffers ----------
+let W, H, dpr, CW, CH, cols, rows, FOC0, FOC, depth, shade, palOf, idOf, motes;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  CH = Math.max(6, Math.floor(H / 112)); CW = CH * 0.6;
+  cols = Math.ceil(W / CW); rows = Math.ceil(H / CH);
+  for (const c of [cv, layer]) { c.width = W * dpr; c.height = H * dpr; }
+  FOC0 = Math.min(H * 1.95, W * 2.3);
+  const n = cols * rows;
+  depth = new Float32Array(n); shade = new Float32Array(n); palOf = new Int8Array(n); idOf = new Int16Array(n);
+  motes = Array.from({ length: 60 }, () => ({ x: Math.random(), y: Math.random(), v: 0.004 + Math.random() * 0.012,
+    ph: Math.random() * 6.28, sp: 0.8 + Math.random() * 2 }));
+}
+
+// the view: the bouquet turns on its own like a turntable; dragging turns and tilts it,
+// the wheel (or a pinch) zooms towards the pointer, and a while after you let go it turns on again
+const view = { auto: 0.4, yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, dragging: false, touched: -1e9 };
+let SW;
+function setView(t) {
+  const a = view.auto + view.yaw, b = view.pitch + 0.03 * Math.sin(t * 0.5);
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+  SW = [ca, 0, sa, sb * sa, cb, -sb * ca, -cb * sa, sb, cb * ca];   // Rx(b) * Ry(a), row-major
+  FOC = FOC0 * view.zoom;
+}
+
+// draw geo placed by frame F (columns) scaled by s at offset T, then turned
+function draw(geo, F, s, T, pal, qMax, gloss, id) {
+  const { P, N, A, Q, count } = geo, [X, Y, Z] = F;
+  for (let i = 0; i < count; i++) {
+    if (Q[i] > qMax) continue;
+    const i3 = i * 3, lx = P[i3], ly = P[i3 + 1], lz = P[i3 + 2];
+    const mx = T[0] + s * (lx * X[0] + ly * Y[0] + lz * Z[0]);
+    const my = T[1] + s * (lx * X[1] + ly * Y[1] + lz * Z[1]);
+    const mz = T[2] + s * (lx * X[2] + ly * Y[2] + lz * Z[2]);
+    const wx = SW[0] * mx + SW[1] * my + SW[2] * mz, wy = SW[3] * mx + SW[4] * my + SW[5] * mz, wz = SW[6] * mx + SW[7] * my + SW[8] * mz;
+    const rx = wx - EYE[0], ry = wy - EYE[1], rz = wz - EYE[2];
+    const cz = rx * FWD[0] + ry * FWD[1] + rz * FWD[2];
+    const x = Math.floor((W / 2 + view.panX + (rx * RIGHT[0] + ry * RIGHT[1] + rz * RIGHT[2]) / cz * FOC) / CW);
+    const y = Math.floor((H * 0.5 + view.panY - (rx * UP[0] + ry * UP[1] + rz * UP[2]) / cz * FOC) / CH);
+    if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+    const k = y * cols + x;
+    if (cz >= depth[k]) continue;
+    const nlx = N[i3], nly = N[i3 + 1], nlz = N[i3 + 2];
+    const bx = nlx * X[0] + nly * Y[0] + nlz * Z[0], by = nlx * X[1] + nly * Y[1] + nlz * Z[1], bz = nlx * X[2] + nly * Y[2] + nlz * Z[2];
+    let nx = SW[0] * bx + SW[1] * by + SW[2] * bz, ny = SW[3] * bx + SW[4] * by + SW[5] * bz, nz = SW[6] * bx + SW[7] * by + SW[8] * bz;
+    let back = 1;
+    if (nx * VIEW[0] + ny * VIEW[1] + nz * VIEW[2] < 0) { nx = -nx; ny = -ny; nz = -nz; back = 0.75; }   // both sides of a petal are lit
+    const lam = Math.max(0, nx * KEY[0] + ny * KEY[1] + nz * KEY[2]);
+    const rim = Math.max(0, nx * BACK[0] + ny * BACK[1] + nz * BACK[2]) * 0.25;
+    const spec = Math.pow(Math.max(0, nx * HALF[0] + ny * HALF[1] + nz * HALF[2]), 24);
+    depth[k] = cz; palOf[k] = pal; idOf[k] = id;
+    shade[k] = (0.22 + 0.78 * lam + rim) * A[i] * back + gloss * spec;
+  }
+}
+const IDENT = [[1, 0, 0], [0, 1, 0], [0, 0, 1]], ORIGIN = [0, 0, 0];
+
+// ---------- frame ----------
+const slopeChar = (dx, dy) => Math.abs(dx) < 0.45 * Math.abs(dy) ? '|' : Math.abs(dy) < 0.45 * Math.abs(dx) ? '-' : (dx * dy < 0 ? '/' : '\\');
+const EDGE_GAP = 0.03;                                  // a surface this far in front of its neighbour gets an outline
+let start = performance.now(), paused = false, pausedAt = 0, last = start;
+
+function render(t) {
+  depth.fill(Infinity); palOf.fill(-1); idOf.fill(-1);   // ids too: stale ones would steer this frame's outlines
+  setView(t);
+  const base = ease(t / 1.2);                           // ribbon, bow and stems rise first
+  draw(STEMS, IDENT, 1, ORIGIN, P_STEM, base * 1.1, 0.2, 200);
+  draw(HANDLE, IDENT, 1, ORIGIN, P_SATIN, base * 1.05, 0.5, 201);
+  draw(PEARLS, IDENT, 1, ORIGIN, P_PEARL, base * 1.05, 0.8, 202);
+  draw(BOW, IDENT, 1, ORIGIN, P_SATIN, ease((t - 0.6) / 0.8) * 1.01, 0.5, 203);
+  draw(ROSE_STEMS, IDENT, 1, ORIGIN, P_STEM, ease((t - 0.8) / 1.2) * 1.01, 0.2, 207);
+  draw(EUC, IDENT, 1, ORIGIN, P_EUC, ease((t - 1.0) / 1.4) * 1.01, 0.15, 205);
+  ROSES.forEach((r, i) => {
+    // buds pop on ring by ring from the top, then open in the same order
+    const appear = ease((t - 1.7 - r.ring * 0.35 - r.delay * 0.3) / 0.35);
+    if (appear <= 0) return;
+    const open = ease((t - 2.6 - r.ring * 0.55 - r.delay * 0.6) / 2.6) * r.openMax;
+    const geoSize = r.size * (0.55 + 0.45 * appear);
+    draw(sepalGeo(open), r.frame, geoSize, r.base, P_FOLIAGE, 1, 0.1, i + 1);
+    draw(roseGeo(0.15 + 0.85 * open, r.style), r.frame, geoSize, r.base, r.pal, 1, r.style ? 0.15 : 0.25, i + 1);
+  });
+  draw(BREATH, IDENT, 1, ORIGIN, P_BREATH, ease((t - 5.2) / 1.2) * 1.01, 0.3, 206);
+
+  // fill single-cell gaps between samples of the same surface
+  for (let y = 1; y < rows - 1; y++) for (let x = 1; x < cols - 1; x++) {
+    const k = y * cols + x;
+    if (palOf[k] >= 0) continue;
+    for (const [a, b] of [[k - 1, k + 1], [k - cols, k + cols]]) {
+      if (palOf[a] >= 0 && idOf[a] === idOf[b] && palOf[b] >= 0 && !POINT_PALS.has(palOf[a]) && Math.abs(depth[a] - depth[b]) < EDGE_GAP) {
+        depth[k] = (depth[a] + depth[b]) / 2; shade[k] = (shade[a] + shade[b]) / 2; palOf[k] = palOf[a]; idOf[k] = idOf[a]; break;
+      }
+    }
+  }
+}
+
+function compose(t) {
+  // a neighbour counts as "behind" if it is empty, farther away, or another object level with or behind this one
+  // (so touching roses still get a line between them)
+  const far = (k2, z, id) => palOf[k2] < 0 ? 1e9 : idOf[k2] !== id && depth[k2] > z - 0.01 ? z + 0.3 : depth[k2];
+  const chars = new Array(cols * rows), colors = new Int16Array(cols * rows).fill(-1);
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const k = y * cols + x, p = palOf[k];
+    if (p < 0) continue;
+    let s2 = shade[k];
+    if (POINT_PALS.has(p)) {                              // pearls and baby's breath: round dots that glint
+      const tw = Math.sin(t * 2.3 + x * 1.7 + y * 0.9);
+      chars[k] = p === P_PEARL ? 'o' : tw > 0.8 ? '*' : 'o';
+      colors[k] = colorOf(p, Math.min(1, s2 + (tw > 0.8 ? 0.3 : 0)));
+      continue;
+    }
+    const z = depth[k], id = idOf[k];
+    const l = x > 0 ? far(k - 1, z, id) : 1e9, r = x < cols - 1 ? far(k + 1, z, id) : 1e9;
+    const u = y > 0 ? far(k - cols, z, id) : 1e9, d = y < rows - 1 ? far(k + cols, z, id) : 1e9;
+    // a real step, not just a surface sloping away: the jump must stand out against the other side's slope
+    // inner petal outlines need a bigger step when zoomed out, or a small rose turns into hatching
+    const gap = k2 => idOf[k2] === id ? EDGE_GAP * Math.max(1, 1.8 / view.zoom) : EDGE_GAP;
+    const jump = (a, b, k2) => a - z > gap(k2) && (b - z > gap(k2) || a - z > 2.5 * Math.abs(z - b));
+    if ((x > 0 && jump(l, r, k - 1)) || (x < cols - 1 && jump(r, l, k + 1)) || (y > 0 && jump(u, d, k - cols)) || (y < rows - 1 && jump(d, u, k + cols))) {
+      // outline where a surface stands in front of what is behind it: petal rims, rose edges, ribbon edges
+      const c = v => Math.min(v, z + 0.3);
+      chars[k] = slopeChar(-(c(d) - c(u)) / CH, (c(r) - c(l)) / CW);
+      s2 = Math.min(1, s2 + 0.15);
+    } else {
+      // just behind the edge of another rose: a dark gap, the shadow it casts on its neighbour
+      const near = k2 => palOf[k2] >= 0 && idOf[k2] !== id && depth[k2] < z - 0.005;
+      if ((x > 0 && near(k - 1)) || (x < cols - 1 && near(k + 1)) || (y > 0 && near(k - cols)) || (y < rows - 1 && near(k + cols))) s2 *= 0.35;
+      chars[k] = RAMP[Math.max(1, Math.min(RAMP.length - 1, Math.round(s2 * (RAMP.length - 1))))];
+    }
+    colors[k] = colorOf(p, s2);
+  }
+  const fade = clamp((t - 0.5) / 2);
+  for (const m of motes) {
+    const tw = (Math.sin(t * m.sp + m.ph) * 0.5 + 0.5) * fade;
+    if (tw < 0.35) continue;
+    const x = Math.floor(m.x * cols), y = Math.floor(m.y * rows), k = y * cols + x;
+    if (x < 0 || y < 0 || x >= cols || y >= rows || colors[k] >= 0) continue;
+    chars[k] = tw > 0.9 ? '+' : '.'; colors[k] = colorOf(P_MOTE, tw * 0.8);
+  }
+  return { chars, colors };
+}
+
+function paint({ chars, colors }) {
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = `bold ${Math.round(CH * 1.0)}px "FiraCode Nerd Font", ui-monospace, Menlo, Consolas, monospace`;
+  g.textBaseline = 'top';
+  const buckets = COLORS.map(() => []);
+  for (let k = 0; k < colors.length; k++) if (colors[k] >= 0) buckets[colors[k]].push(k);
+  buckets.forEach((list, c) => {
+    if (!list.length) return;
+    g.fillStyle = COLORS[c];
+    for (const k of list) g.fillText(chars[k], (k % cols) * CW, Math.floor(k / cols) * CH);
+  });
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#08080c'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 0.5; ctx.filter = `blur(${Math.round(CH * 0.7 * dpr)}px)`; ctx.drawImage(layer, 0, 0);
+  ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.drawImage(layer, 0, 0);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t = ((paused ? pausedAt : now) - start) / 1000, dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!paused) {
+    for (const m of motes) { m.y -= m.v * dt; if (m.y < 0) { m.y = 1; m.x = Math.random(); } }
+    if (!view.dragging && now - view.touched > 2500) view.auto += dt * TAU / 16;
+  }
+  render(t);
+  paint(compose(t));
+}
+
+function restart() { start = last = performance.now(); paused = false; }
+function zoomAt(f, mx, my) {
+  const z = Math.max(0.6, Math.min(5, view.zoom * f)); f = z / view.zoom; view.zoom = z;
+  // keep the point under the pointer where it is
+  view.panX = mx - W / 2 - (mx - W / 2 - view.panX) * f;
+  view.panY = my - H / 2 - (my - H / 2 - view.panY) * f;
+  view.touched = performance.now();
+}
+const pointers = new Map();
+let pinch = 0;
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId); pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  view.dragging = true; view.touched = performance.now(); cv.style.cursor = 'grabbing';
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = Math.hypot(a.x - b.x, a.y - b.y); }
+});
+cv.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY; view.touched = performance.now();
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch > 0) zoomAt(d / pinch, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    pinch = d;
+  } else if (e.shiftKey || e.buttons === 2 || e.buttons === 4) { view.panX += dx; view.panY += dy; }   // move the bouquet
+  else { view.yaw += dx * 0.008; view.pitch = Math.max(-0.6, Math.min(1.1, view.pitch + dy * 0.006)); }
+});
+const release = e => {
+  pointers.delete(e.pointerId); pinch = 0;
+  if (!pointers.size) { view.dragging = false; cv.style.cursor = 'grab'; }
+};
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
+cv.addEventListener('dblclick', () => Object.assign(view, { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, touched: -1e9 }));
+addEventListener('resize', resize);
+addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') restart();
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (paused) { const gap = performance.now() - pausedAt; start += gap; last += gap; paused = false; }
+    else { paused = true; pausedAt = performance.now(); }
+  }
+});
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
