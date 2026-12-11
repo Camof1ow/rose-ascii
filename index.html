@@ -3,221 +3,151 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rose bouquet · ASCII</title>
+<title>Bridal bouquet · ASCII 3D (Rust/WebAssembly)</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #07070c; overflow: hidden; }
-  canvas { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+  html, body { margin: 0; height: 100%; background: #08080c; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  #hint { position: fixed; left: 14px; bottom: 10px; color: #5c5866; font: 12px ui-monospace, monospace; pointer-events: none; }
 </style>
 </head>
 <body>
-<canvas id="c"></canvas>
+<canvas id="c" role="img" aria-label="ASCII bridal bouquet, drag to rotate"></canvas>
+<div id="hint">drag: rotate · shift/right-drag: move · wheel: zoom · double-click: reset · R: replay · space: pause</div>
+<script src="rose_wasm.js"></script>
 <script>
-// Click or R: restart · Space: pause
+// The bouquet is built, lit and turned into letters by Rust (wasm/src/lib.rs, embedded in rose_wasm.js).
+// This page paints the letters, handles input and adds the background specks.
+// Drag: rotate · Shift/right-drag: move · Wheel or pinch: zoom · Double-click: reset view · R: replay · Space: pause
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const layer = document.createElement('canvas'), g = layer.getContext('2d');
 
-// ---- palette: every colour gets an index so cells can be drawn grouped by colour ----
-const COLORS = [], C = {};
-function pal(name, list) { C[name] = list.map(c => (COLORS.push(c), COLORS.length - 1)); }
-pal('red',     ['#3d0410', '#6e0a1f', '#a5122d', '#d81f42', '#ff4f6e', '#ff9aae']);
-pal('crimson', ['#2e0208', '#560614', '#86091f', '#b80f2c', '#e8304d', '#ff8592']);
-pal('pink',    ['#4a1325', '#7d2342', '#b63a63', '#e45d8a', '#ff8fb4', '#ffd0e0']);
-pal('leaf',    ['#12351a', '#1f5a2a', '#2f803b', '#47a84f', '#73cf6c']);
-pal('stem',    ['#1d4a24', '#2e7036', '#3f9447']);
-pal('sunk',    ['#1d4a4a', '#2c6b6b']);
-pal('glass',   ['#2a4a66', '#4f86b0', '#8fc9f2', '#d6efff']);
-pal('water',   ['#173a5c', '#2b6a9e', '#58a6e0']);
-pal('mote',    ['#5a4a2a', '#a8894a', '#ffe3a0']);
-pal('table',   ['#2a2630', '#3d3846']);
-const ROSE_PALS = ['red', 'crimson', 'pink', 'red', 'crimson', 'red', 'pink'];
-const RAMP = ' .,:;=+*%#@';
-
-const lv = (name, b) => { const p = C[name]; return p[Math.max(0, Math.min(p.length - 1, Math.floor(b * p.length)))]; };
+// colour list: same order and lengths as PAL_LEN / PAL_OFFSET in lib.rs
+const COLORS = [], PALS = [];
+function pal(list) { PALS.push(list.map(c => (COLORS.push(c), COLORS.length - 1))); return PALS.length - 1; }
+pal(['#3e3a35', '#77716a', '#b9b2a7', '#e6dfd3', '#f8f3ea', '#fffdf8', '#ffffff']);   // ivory
+pal(['#4d1424', '#86284a', '#c24672', '#ec6f98', '#ff9cb8', '#ffc6d6', '#ffe8ef']);   // blush
+pal(['#4a2a12', '#7f4a22', '#b87339', '#e09a55', '#f3bb80', '#ffd8ad', '#fff0dd']);   // champagne
+pal(['#2b0208', '#55061a', '#8a0c2c', '#bd123b', '#e52a52', '#ff5f7e', '#ffa1b4']);   // burgundy
+pal(['#1a3d22', '#2a5e33', '#3d8247', '#58a862', '#7fcc84']);                         // sepals
+pal(['#3e5249', '#5f7a6e', '#86a596', '#a9c6b8', '#cde3d7', '#eef8f2']);              // eucalyptus
+pal(['#4d4842', '#837b71', '#b8afa3', '#ddd5c9', '#f4eee6', '#ffffff']);              // satin
+pal(['#8a857c', '#d8d2c6', '#ffffff']);                                               // pearls
+pal(['#7d7a74', '#d9d6cf', '#ffffff']);                                               // baby's breath
+pal(['#2f5a28', '#4a823e', '#69a656', '#8fca72', '#b5e696']);                         // stems
+const P_MOTE = pal(['#3d3424', '#8c7448', '#f2d79a']);
+const colorOf = (p, s) => { const l = PALS[p]; return l[Math.max(0, Math.min(l.length - 1, Math.floor(s * l.length)))]; };
+const GLYPH = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const TAU = Math.PI * 2;
 const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
-const ease = v => { v = clamp(v); return v * v * (3 - 2 * v); };
-const fract = v => v - Math.floor(v);
-const rampChar = b => RAMP[Math.max(1, Math.min(RAMP.length - 1, Math.round(b * (RAMP.length - 1))))];
 
-// ---- grid ----
-let W, H, dpr, CW, CH, cols, rows, ch, ci, u, X0, vb, vt, heads, motes;
+let wasm, chars, colors;
+let W, H, dpr, CW, CH, cols, rows, FOC0, motes;
+function bindBuffers() {
+  // views go stale whenever wasm memory grows, so they are rebuilt after every call into it
+  const buf = wasm.memory.buffer, n = cols * rows;
+  chars = new Uint8Array(buf, wasm.chars_ptr(), n);
+  colors = new Int16Array(buf, wasm.colors_ptr(), n);
+}
 function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 2);
   W = innerWidth; H = innerHeight;
-  CH = Math.max(8, Math.floor(H / 80)); CW = CH * 0.6;
+  CH = Math.max(6, Math.floor(H / 112)); CW = CH * 0.6;
   cols = Math.ceil(W / CW); rows = Math.ceil(H / CH);
   for (const c of [cv, layer]) { c.width = W * dpr; c.height = H * dpr; }
-  ch = new Array(cols * rows); ci = new Int16Array(cols * rows);
-  u = Math.min(W / 75, H / 100);
-  X0 = W / 2; vb = H * 0.95; vt = vb - 28 * u;
-  // rose heads: [dx, dy, radius] in units, relative to a point above the vase
-  const top = vt - 34 * u;
-  heads = [[0, -14, 10], [-17, -5, 8.6], [17, -6, 8.8], [-8, 8, 8.2], [9, 7, 8], [-27, 10, 7], [27, 9, 7.2]]
-    .map(([dx, dy, r], i) => ({ x: X0 + dx * u, y: top + dy * u, r: r * u, i, rot: i * 1.7, pal: ROSE_PALS[i] }));
-  motes = Array.from({ length: 70 }, () => ({ x: Math.random() * W, y: Math.random() * H,
-    v: (0.6 + Math.random() * 1.6) * u, ph: Math.random() * 6.28, sp: 0.8 + Math.random() * 2 }));
-}
-function put(x, y, c, col) {
-  if (x < 0 || y < 0 || x >= cols || y >= rows) return;
-  const k = y * cols + x; ch[k] = c; ci[k] = col;
-}
-const cellX = px => Math.floor(px / CW), cellY = py => Math.floor(py / CH);
-const slopeChar = (dx, dy) => Math.abs(dx) < 0.4 * Math.abs(dy) ? '|' : Math.abs(dy) < 0.4 * Math.abs(dx) ? '-' : (dx * dy < 0 ? '/' : '\\');
-
-// ---- scene pieces ----
-function stemCurve(h, t) {
-  const sway = Math.sin(t * 0.7 + h.i * 0.9) * 0.7 * u + Math.sin(t * 0.33) * 1.4 * u;
-  const p0 = { x: X0 + (h.i - 3) * 0.9 * u, y: vb - 3 * u };
-  const p2 = { x: h.x + sway, y: h.y };
-  const p1 = { x: p0.x + (p2.x - p0.x) * 0.25, y: p0.y + (p2.y - p0.y) * 0.65 };
-  return { p0, p1, p2, at(s) {
-    const a = 1 - s;
-    return { x: a * a * p0.x + 2 * a * s * p1.x + s * s * p2.x, y: a * a * p0.y + 2 * a * s * p1.y + s * s * p2.y,
-      dx: 2 * a * (p1.x - p0.x) + 2 * s * (p2.x - p1.x), dy: 2 * a * (p1.y - p0.y) + 2 * s * (p2.y - p1.y) };
-  } };
+  FOC0 = Math.min(H * 1.95, W * 2.3);
+  motes = Array.from({ length: 60 }, () => ({ x: Math.random(), y: Math.random(), v: 0.004 + Math.random() * 0.012,
+    ph: Math.random() * 6.28, sp: 0.8 + Math.random() * 2 }));
+  if (wasm) { wasm.resize(cols, rows, W, H, CW, CH, FOC0); bindBuffers(); }
 }
 
-function drawMotes(t, dt) {
+// the view: the bouquet turns on its own like a turntable; dragging turns and tilts it,
+// the wheel (or a pinch) zooms towards the pointer, and a while after you let go it turns on again
+const view = { auto: 0.4, yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, dragging: false, touched: -1e9 };
+
+function renderFrame(t) {
+  wasm.frame(t, view.auto, view.yaw, view.pitch, view.zoom, view.panX, view.panY);
+  bindBuffers();
+}
+
+function addMotes(t) {
   const fade = clamp((t - 0.5) / 2);
   for (const m of motes) {
-    m.y -= m.v * dt; m.x += Math.sin(t * 0.5 + m.ph) * 0.1 * u * dt;
-    if (m.y < -CH) { m.y = H + CH; m.x = Math.random() * W; }
     const tw = (Math.sin(t * m.sp + m.ph) * 0.5 + 0.5) * fade;
-    if (tw < 0.15) continue;
-    put(cellX(m.x), cellY(m.y), tw > 0.85 ? '*' : tw > 0.5 ? '+' : '.', lv('mote', tw));
+    if (tw < 0.35) continue;
+    const x = Math.floor(m.x * cols), y = Math.floor(m.y * rows), k = y * cols + x;
+    if (x < 0 || y < 0 || x >= cols || y >= rows || colors[k] >= 0) continue;
+    chars[k] = tw > 0.9 ? 43 : 46; colors[k] = colorOf(P_MOTE, tw * 0.8);   // '+' or '.'
   }
 }
 
-function drawStem(curve, grow) {
-  const step = Math.min(CW, CH) * 0.45 / Math.hypot(curve.p2.x - curve.p0.x, curve.p2.y - curve.p0.y);
-  for (let s = 0; s <= grow; s += step) {
-    const p = curve.at(s);
-    put(cellX(p.x), cellY(p.y), slopeChar(p.dx, p.dy), lv('stem', 0.3 + 0.7 * s));
-  }
-}
-
-function drawLeaf(curve, s, side, grow) {
-  if (grow <= 0) return;
-  const b = curve.at(s), ang = Math.atan2(b.dy, b.dx) + side * 0.95;
-  const ax = Math.cos(ang), ay = Math.sin(ang), L = 9 * u * grow, w = 3 * u * grow;
-  const x0 = cellX(Math.min(b.x, b.x + ax * L) - w), x1 = cellX(Math.max(b.x, b.x + ax * L) + w);
-  const y0 = cellY(Math.min(b.y, b.y + ay * L) - w), y1 = cellY(Math.max(b.y, b.y + ay * L) + w);
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-    const vx = (x + 0.5) * CW - b.x, vy = (y + 0.5) * CH - b.y;
-    const a = vx * ax + vy * ay, q = -vx * ay + vy * ax;
-    if (a < 0 || a > L) continue;
-    const half = w * Math.pow(Math.sin(Math.PI * a / L), 0.75);
-    if (Math.abs(q) > half) continue;
-    if (Math.abs(q) < CW * 0.45 && a > L * 0.08) { put(x, y, slopeChar(ax, ay), C.leaf[1]); continue; }
-    const br = 0.35 + 0.65 * (1 - Math.abs(q) / half) * (0.75 + 0.25 * Math.sin(a / L * 9));
-    put(x, y, rampChar(br * 0.8), lv('leaf', br));
-  }
-}
-
-function drawRose(h, curve, appear, bloom, t) {
-  if (appear <= 0) return;
-  const c = curve.p2, R = h.r * (0.32 + 0.68 * bloom) * appear;
-  const sy = 0.82 + 0.7 * (1 - bloom);            // closed buds are tall, open roses are seen slightly from above
-  const turns = 1.4 + 1.8 * bloom;                // more visible spiral as it opens
-  const x0 = cellX(c.x - R), x1 = cellX(c.x + R), y0 = cellY(c.y - R * sy), y1 = cellY(c.y + R * sy);
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-    const dx = (x + 0.5) * CW - c.x, dy = ((y + 0.5) * CH - c.y) / sy;
-    const d = Math.hypot(dx, dy) / R;
-    const th = Math.atan2(dy, dx) + h.rot + t * 0.04;
-    const rim = 0.86 + 0.14 * Math.cos(5 * th + h.i);  // scalloped outer petals
-    if (d > rim) continue;
-    if (d < 0.16) { put(x, y, '@', lv(h.pal, 0.62)); continue; }   // tight closed heart
-    const s = fract(th / (2 * Math.PI) * 2 - Math.log(d + 0.03) * turns);
-    const light = clamp(-(dx + dy) / (2 * R)) * 0.2;  // light from the top left
-    if (d > rim - 0.07) { put(x, y, slopeChar(-dy * sy, dx), lv(h.pal, 0.72 + light)); continue; }
-    if (s > 0.84) {
-      // a petal's rolled edge catches the light; draw it along the spiral's direction
-      const ph = Math.atan2(dy, dx), cs = Math.cos(ph), sn = Math.sin(ph), k = 1 / Math.PI;
-      put(x, y, slopeChar(k * cs - turns * sn, (k * sn + turns * cs) * sy), lv(h.pal, 0.92));
-      continue;
-    }
-    // shadow is deepest right after an edge, where the next petal tucks underneath
-    const br = (0.18 + 0.62 * s) * (1 - 0.3 * d) + light;
-    put(x, y, rampChar(br), lv(h.pal, br));
-  }
-  if (bloom < 0.6) {                                // green sepals hugging the bud
-    const cy = c.y + R * sy * 0.75;
-    for (const side of [-1, 1]) put(cellX(c.x + side * R * 0.7), cellY(cy), side < 0 ? '\\' : '/', C.leaf[2]);
-  }
-}
-
-function drawVase(t) {
-  const reveal = ease(t / 1.4) * (vb - vt);
-  const waterY = vt + 10 * u, hw = py => u * (7 + 4 * Math.sin(Math.PI * clamp((py - vt) / (vb - vt))));
-  const yTop = cellY(vt), yBot = cellY(vb);
-  let prevL = null, prevR = null;
-  for (let y = yTop; y <= yBot; y++) {
-    const py = (y + 0.5) * CH;
-    if (vb - py > reveal) { prevL = prevR = null; continue; }
-    const w = hw(py), xl = cellX(X0 - w), xr = cellX(X0 + w);
-    for (let x = xl + 1; x < xr; x++) {
-      const k = y * cols + x;
-      if (y === yBot) { put(x, y, '_', C.glass[2]); continue; }
-      if (y === yTop) { put(x, y, '-', C.glass[1]); continue; }
-      if (py < waterY) continue;
-      if (py - waterY < CH) { put(x, y, (x + Math.floor(t * 3)) % 3 ? '-' : '~', C.water[2]); continue; }
-      if (ch[k]) { ci[k] = ch[k] === '|' || ch[k] === '/' || ch[k] === '\\' ? C.sunk[1] : C.sunk[0]; continue; }
-      if ((x * 7 + y * 13 + Math.floor(t * 1.5)) % 17 === 0) put(x, y, '.', C.water[0]);
-    }
-    put(xl, y, prevL === null || prevL === xl ? '|' : prevL > xl ? '/' : '\\', C.glass[2]);
-    put(xr, y, prevR === null || prevR === xr ? '|' : prevR < xr ? '\\' : '/', C.glass[2]);
-    if (py > vt + 3 * u && py < vb - 4 * u) put(cellX(X0 - w * 0.62), y, '(', C.glass[3]);
-    prevL = xl; prevR = xr;
-  }
-  const ty = yBot + 1;
-  for (let x = cellX(X0 - 34 * u); x <= cellX(X0 + 34 * u); x++)
-    put(x, ty, '_', Math.abs((x + 0.5) * CW - X0) < 18 * u ? C.table[1] : C.table[0]);
-}
-
-// ---- frame ----
-let start = performance.now(), last = start, paused = false, pausedAt = 0;
-function frame(now) {
-  requestAnimationFrame(frame);
-  if (paused) return;
-  const t = (now - start) / 1000, dt = Math.min(0.1, (now - last) / 1000); last = now;
-  ch.fill(undefined); ci.fill(-1);
-
-  drawMotes(t, dt);
-  const curves = heads.map(h => stemCurve(h, t));
-  heads.forEach((h, i) => drawStem(curves[i], ease((t - 1.0 - i * 0.25) / 2.4)));
-  heads.forEach((h, i) => {
-    const gl = ease((t - 3.0 - i * 0.2) / 1.2);
-    drawLeaf(curves[i], 0.42, i % 2 ? 1 : -1, gl);
-    drawLeaf(curves[i], 0.66, i % 2 ? -1 : 1, gl * 0.85);
-  });
-  // draw back roses first so the front ones overlap them
-  [...heads].sort((a, b) => a.y - b.y).forEach(h => {
-    const i = h.i;
-    drawRose(h, curves[i], ease((t - 3.4 - i * 0.55) / 0.6), ease((t - 4.4 - i * 0.55) / 2.4), t);
-  });
-  drawVase(t);
-
-  // one pass per colour keeps fillStyle changes to the palette size
+function paint() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
-  g.font = `${Math.round(CH * 0.95)}px "FiraCode Nerd Font", ui-monospace, Menlo, Consolas, monospace`;
+  g.font = `bold ${Math.round(CH * 1.0)}px "FiraCode Nerd Font", ui-monospace, Menlo, Consolas, monospace`;
   g.textBaseline = 'top';
   const buckets = COLORS.map(() => []);
-  for (let k = 0; k < ci.length; k++) if (ci[k] >= 0 && ch[k] !== ' ') buckets[ci[k]].push(k);
+  for (let k = 0; k < colors.length; k++) if (colors[k] >= 0) buckets[colors[k]].push(k);
   buckets.forEach((list, c) => {
     if (!list.length) return;
     g.fillStyle = COLORS[c];
-    for (const k of list) g.fillText(ch[k], (k % cols) * CW, Math.floor(k / cols) * CH);
+    for (const k of list) g.fillText(GLYPH[chars[k]], (k % cols) * CW, Math.floor(k / cols) * CH);
   });
-
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#07070c'; ctx.fillRect(0, 0, cv.width, cv.height);
-  ctx.globalAlpha = 0.75; ctx.filter = `blur(${Math.round(CH * 0.5 * dpr)}px)`; ctx.drawImage(layer, 0, 0);
+  ctx.fillStyle = '#08080c'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 0.5; ctx.filter = `blur(${Math.round(CH * 0.7 * dpr)}px)`; ctx.drawImage(layer, 0, 0);
   ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.drawImage(layer, 0, 0);
 }
 
+let start = performance.now(), paused = false, pausedAt = 0, last = start;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t = ((paused ? pausedAt : now) - start) / 1000, dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!paused) {
+    for (const m of motes) { m.y -= m.v * dt; if (m.y < 0) { m.y = 1; m.x = Math.random(); } }
+    if (!view.dragging && now - view.touched > 2500) view.auto += dt * TAU / 16;
+  }
+  renderFrame(t);
+  addMotes(t);
+  paint();
+}
+
 function restart() { start = last = performance.now(); paused = false; }
+function zoomAt(f, mx, my) {
+  const z = Math.max(0.6, Math.min(5, view.zoom * f)); f = z / view.zoom; view.zoom = z;
+  // keep the point under the pointer where it is
+  view.panX = mx - W / 2 - (mx - W / 2 - view.panX) * f;
+  view.panY = my - H / 2 - (my - H / 2 - view.panY) * f;
+  view.touched = performance.now();
+}
+const pointers = new Map();
+let pinch = 0;
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId); pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  view.dragging = true; view.touched = performance.now(); cv.style.cursor = 'grabbing';
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = Math.hypot(a.x - b.x, a.y - b.y); }
+});
+cv.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY; view.touched = performance.now();
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch > 0) zoomAt(d / pinch, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    pinch = d;
+  } else if (e.shiftKey || e.buttons === 2 || e.buttons === 4) { view.panX += dx; view.panY += dy; }   // move the bouquet
+  else { view.yaw += dx * 0.008; view.pitch = Math.max(-0.6, Math.min(1.1, view.pitch + dy * 0.006)); }
+});
+const release = e => {
+  pointers.delete(e.pointerId); pinch = 0;
+  if (!pointers.size) { view.dragging = false; cv.style.cursor = 'grab'; }
+};
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); }, { passive: false });
+cv.addEventListener('dblclick', () => Object.assign(view, { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, touched: -1e9 }));
 addEventListener('resize', resize);
-cv.addEventListener('click', restart);
 addEventListener('keydown', e => {
   if (e.key === 'r' || e.key === 'R') restart();
   if (e.key === ' ') {
@@ -226,8 +156,14 @@ addEventListener('keydown', e => {
     else { paused = true; pausedAt = performance.now(); }
   }
 });
-resize();
-requestAnimationFrame(frame);
+
+const bytes = Uint8Array.from(atob(ROSE_WASM), c => c.charCodeAt(0));
+WebAssembly.instantiate(bytes).then(({ instance }) => {
+  wasm = instance.exports;
+  resize();
+  restart();
+  requestAnimationFrame(frame);
+});
 </script>
 </body>
 </html>

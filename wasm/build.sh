@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Build the wasm module and embed it as base64 in ../rose_wasm.js, so wasm.html also runs from file://
+# Build the wasm module and embed it as base64 in ../rose_wasm.js, so index.html also runs from file://
 # (browsers refuse to fetch() a local .wasm file).
 set -e
 cd "$(dirname "$0")"
